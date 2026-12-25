@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """
-SmartThings -> MQTT bridge (Home Assistant add-on).
+SmartThings -> MQTT bridge (Home Assistant add-on), generic edition.
 
-Controls a Samsung oven (monitoring) and robot vacuum (monitor + control)
-through the SmartThings cloud API v1, using the SmartThings CLI OAuth client
-(controller:stCli). No paid SmartThings API plan is required.
+Auto-discovers every device on a SmartThings account and exposes them to Home
+Assistant over MQTT discovery, using the SmartThings CLI OAuth client
+(controller:stCli). No paid SmartThings API plan required.
 
-Auth: the add-on is seeded once with the refreshToken taken from the CLI's
-credentials.json (produced by `smartthings devices` on a PC). It refreshes the
-access token automatically and persists the rotating refresh token to /data,
-so restarts survive without re-login.
+- Monitoring (read) is generic: a broad set of capabilities becomes
+  sensors / binary_sensors automatically.
+- Control is provided for well-understood types: power switch, air conditioner
+  (climate), robot vacuum, and audio (volume / mute / input / sound mode).
+
+Auth: seed once with the refreshToken from the CLI credentials.json
+(`smartthings devices` on a PC). The access token is refreshed automatically
+and the rotating refresh token is persisted to /data.
 """
 
 import json
 import logging
 import os
+import re
 import ssl
 import threading
 import time
@@ -25,8 +30,6 @@ import urllib.request
 import paho.mqtt.client as mqtt
 
 # --------------------------------------------------------------------------
-# Constants (SmartThings CLI public OAuth client)
-# --------------------------------------------------------------------------
 CLIENT_ID = "d18cf96e-c626-4433-bf51-ddbb10c5d1ed"
 TOKEN_URL = "https://auth-global.api.smartthings.com/oauth/token"
 API_BASE = "https://api.smartthings.com/v1"
@@ -35,31 +38,8 @@ DATA_DIR = "/data"
 OPTIONS_PATH = os.path.join(DATA_DIR, "options.json")
 TOKEN_STORE = os.path.join(DATA_DIR, "token.json")
 
-# --------------------------------------------------------------------------
-# Vacuum command mapping  <-- EDIT HERE if a command does not work
-# Each entry is a list of SmartThings commands sent to the vacuum device.
-# --------------------------------------------------------------------------
-VACUUM_COMMANDS = {
-    "start": [{"component": "main", "capability": "robotCleanerCleaningMode",
-               "command": "setRobotCleanerCleaningMode", "arguments": ["auto"]}],
-    "stop": [{"component": "main", "capability": "robotCleanerCleaningMode",
-              "command": "setRobotCleanerCleaningMode", "arguments": ["stop"]}],
-    "pause": [{"component": "main", "capability": "robotCleanerMovement",
-               "command": "setRobotCleanerMovement", "arguments": ["pause"]}],
-    "return_to_base": [{"component": "main", "capability": "robotCleanerMovement",
-                        "command": "setRobotCleanerMovement", "arguments": ["homing"]}],
-}
-
-# operatingState (samsungce.robotCleanerOperatingState) -> HA vacuum state
-VAC_STATE_MAP = {
-    "charged": "docked", "charging": "docked", "chargingForRemainingJob": "docked",
-    "homing": "returning",
-    "cleaning": "cleaning", "moving": "cleaning", "exploring": "cleaning",
-    "monitoring": "cleaning", "patrol": "cleaning", "emitDust": "cleaning",
-    "paused": "paused",
-    "idle": "idle", "powerSaving": "idle",
-    "error": "error",
-}
+BASE = "stbridge"
+AVAIL = f"{BASE}/status"
 
 # --------------------------------------------------------------------------
 # Options
@@ -68,18 +48,15 @@ with open(OPTIONS_PATH) as _f:
     OPTS = json.load(_f)
 
 POLL = max(10, int(OPTS.get("poll_interval", 30)))
-OVEN_ID = (OPTS.get("oven_device_id") or "").strip()
-VAC_ID = (OPTS.get("vacuum_device_id") or "").strip()
 DISC = (OPTS.get("discovery_prefix") or "homeassistant").strip()
 SEED_RT = (OPTS.get("refresh_token") or "").strip()
 LOG_LEVEL = (OPTS.get("log_level") or "info").upper()
+INCLUDE = [s.strip().lower() for s in (OPTS.get("include") or []) if s.strip()]
+EXCLUDE = [s.strip().lower() for s in (OPTS.get("exclude") or []) if s.strip()]
 
 logging.basicConfig(level=getattr(logging, LOG_LEVEL, logging.INFO),
                     format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("stbridge")
-
-BASE_TOPIC = "stbridge"
-AVAIL_TOPIC = f"{BASE_TOPIC}/status"
 
 # --------------------------------------------------------------------------
 # Token management
@@ -89,27 +66,24 @@ _access_token = None
 _access_expiry = 0.0
 
 
-def _stored_refresh_token():
+def _stored_rt():
     if os.path.exists(TOKEN_STORE):
         try:
             with open(TOKEN_STORE) as f:
-                rt = json.load(f).get("refresh_token")
-                if rt:
-                    return rt
+                return json.load(f).get("refresh_token")
         except Exception:
-            pass
+            return None
     return None
 
 
-def _save_refresh_token(rt):
+def _save_rt(rt):
     tmp = TOKEN_STORE + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"refresh_token": rt}, f)
     os.replace(tmp, TOKEN_STORE)
 
 
-def _try_refresh(rt):
-    """POST the refresh grant. Returns parsed body or raises urllib HTTPError."""
+def _post_refresh(rt):
     data = urllib.parse.urlencode({
         "grant_type": "refresh_token",
         "client_id": CLIENT_ID,
@@ -122,59 +96,48 @@ def _try_refresh(rt):
         return json.load(resp)
 
 
-def refresh_access_token():
+def refresh_token():
     global _access_token, _access_expiry
-    # Prefer the rotating token in /data; fall back to the seeded option token.
-    candidates = []
-    stored = _stored_refresh_token()
-    if stored:
-        candidates.append(("stored", stored))
-    if SEED_RT and SEED_RT not in [c[1] for c in candidates]:
-        candidates.append(("seed", SEED_RT))
-    if not candidates:
-        raise RuntimeError("No refresh token. Put the refreshToken from "
-                           "credentials.json into the add-on option 'refresh_token'.")
-
-    last_err = None
-    for source, rt in candidates:
+    cands = []
+    s = _stored_rt()
+    if s:
+        cands.append(("stored", s))
+    if SEED_RT and SEED_RT not in [c[1] for c in cands]:
+        cands.append(("seed", SEED_RT))
+    if not cands:
+        raise RuntimeError("No refresh token. Put refreshToken from credentials.json "
+                           "into the add-on option 'refresh_token'.")
+    err = None
+    for src, rt in cands:
         try:
-            body = _try_refresh(rt)
+            body = _post_refresh(rt)
         except urllib.error.HTTPError as e:
-            msg = e.read().decode(errors="replace")
-            last_err = RuntimeError(f"Token refresh failed ({source}) {e.code}: {msg}")
-            log.warning("%s", last_err)
+            err = RuntimeError(f"Refresh failed ({src}) {e.code}: {e.read().decode(errors='replace')}")
+            log.warning("%s", err)
             continue
         _access_token = body["access_token"]
         _access_expiry = time.time() + int(body.get("expires_in", 300)) - 60
-        new_rt = body.get("refresh_token")
-        if new_rt:
-            _save_refresh_token(new_rt)
-        log.info("Access token refreshed via %s (expires in %ss)",
-                 source, body.get("expires_in"))
+        if body.get("refresh_token"):
+            _save_rt(body["refresh_token"])
+        log.info("Access token refreshed via %s (expires in %ss)", src, body.get("expires_in"))
         return _access_token
-    raise last_err or RuntimeError("Token refresh failed")
+    raise err or RuntimeError("Refresh failed")
 
 
-def get_token():
+def token():
     with _tok_lock:
         if _access_token is None or time.time() >= _access_expiry:
-            refresh_access_token()
+            refresh_token()
         return _access_token
 
 
-def _force_refresh():
-    with _tok_lock:
-        refresh_access_token()
-
-
 # --------------------------------------------------------------------------
-# SmartThings API helpers
+# SmartThings API
 # --------------------------------------------------------------------------
 def _api(method, path, body=None, _retry=True):
-    url = API_BASE + path
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Authorization", "Bearer " + get_token())
+    req = urllib.request.Request(API_BASE + path, data=data, method=method)
+    req.add_header("Authorization", "Bearer " + token())
     req.add_header("Accept", "application/json")
     if data is not None:
         req.add_header("Content-Type", "application/json")
@@ -184,35 +147,348 @@ def _api(method, path, body=None, _retry=True):
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
         if e.code == 401 and _retry:
-            log.info("401 from API, refreshing token and retrying")
-            _force_refresh()
+            with _tok_lock:
+                refresh_token()
             return _api(method, path, body, _retry=False)
-        msg = e.read().decode(errors="replace")
-        raise RuntimeError(f"API {method} {path} -> {e.code}: {msg}")
+        raise RuntimeError(f"API {method} {path} -> {e.code}: {e.read().decode(errors='replace')}")
 
 
-def get_status(device_id):
-    return _api("GET", f"/devices/{device_id}/status")
+def list_devices():
+    out, page = [], "/devices?max=200"
+    while page:
+        resp = _api("GET", page)
+        out.extend(resp.get("items", []))
+        nxt = (resp.get("_links") or {}).get("next", {})
+        href = nxt.get("href") if isinstance(nxt, dict) else None
+        page = ("/" + href.split("/v1/", 1)[1]) if href and "/v1/" in href else None
+    return out
 
 
-def send_commands(device_id, commands):
-    return _api("POST", f"/devices/{device_id}/commands", {"commands": commands})
+def get_status(dev_id):
+    return _api("GET", f"/devices/{dev_id}/status")
 
 
-def cval(status, capability, attribute, component="main", default=None):
+def send_commands(dev_id, commands):
+    return _api("POST", f"/devices/{dev_id}/commands", {"commands": commands})
+
+
+def val(main, cap, attr, default=None):
     try:
-        return status["components"][component][capability][attribute]["value"]
+        return main[cap][attr]["value"]
     except (KeyError, TypeError):
         return default
 
 
 # --------------------------------------------------------------------------
+# Capability -> entity mapping
+# Read-only sensors: (cap, attr, key, name, device_class, unit)
+# --------------------------------------------------------------------------
+SENSORS = [
+    ("battery", "battery", "battery", "Заряд", "battery", "%"),
+    ("temperatureMeasurement", "temperature", "temperature", "Температура", "temperature", "°C"),
+    ("relativeHumidityMeasurement", "humidity", "humidity", "Влажность", "humidity", "%"),
+    ("thermostatCoolingSetpoint", "coolingSetpoint", "cooling_setpoint", "Уставка охл.", "temperature", "°C"),
+    ("illuminanceMeasurement", "illuminance", "illuminance", "Освещённость", "illuminance", "lx"),
+    ("dustSensor", "fineDustLevel", "fine_dust", "Мелкая пыль", None, "µg/m³"),
+    ("dustSensor", "dustLevel", "dust", "Пыль", None, "µg/m³"),
+    ("airQualitySensor", "airQuality", "air_quality", "Качество воздуха", None, None),
+    ("ovenOperatingState", "machineState", "oven_state", "Духовка: состояние", None, None),
+    ("ovenOperatingState", "ovenJobState", "oven_job", "Духовка: задание", None, None),
+    ("ovenOperatingState", "completionTime", "oven_completion", "Духовка: завершение", "timestamp", None),
+    ("ovenOperatingState", "progress", "oven_progress", "Духовка: прогресс", None, "%"),
+    ("ovenSetpoint", "ovenSetpoint", "oven_setpoint", "Духовка: уставка", "temperature", "°C"),
+    ("washerOperatingState", "machineState", "washer_state", "Стиралка: состояние", None, None),
+    ("washerOperatingState", "washerJobState", "washer_job", "Стиралка: задание", None, None),
+    ("washerOperatingState", "completionTime", "washer_completion", "Стиралка: завершение", "timestamp", None),
+    ("dryerOperatingState", "machineState", "dryer_state", "Сушилка: состояние", None, None),
+    ("dryerOperatingState", "dryerJobState", "dryer_job", "Сушилка: задание", None, None),
+    ("dryerOperatingState", "completionTime", "dryer_completion", "Сушилка: завершение", "timestamp", None),
+    ("dishwasherOperatingState", "machineState", "dishwasher_state", "Посудомойка: состояние", None, None),
+    ("mediaPlayback", "playbackStatus", "playback", "Воспроизведение", None, None),
+    ("robotCleanerCleaningMode", "robotCleanerCleaningMode", "clean_mode", "Режим уборки", None, None),
+    ("samsungce.robotCleanerOperatingState", "operatingState", "vac_op", "Пылесос: операция", None, None),
+]
+
+# Binary sensors: (cap, attr, key, name, device_class, payload_on, payload_off)
+BINARIES = [
+    ("contactSensor", "contact", "contact", "Контакт", "door", "open", "closed"),
+    ("doorState", "doorState", "door", "Дверца", "door", "open", "closed"),
+    ("samsungce.doorState", "doorState", "door", "Дверца", "door", "open", "closed"),
+    ("waterSensor", "water", "leak", "Протечка", "moisture", "wet", "dry"),
+    ("motionSensor", "motion", "motion", "Движение", "motion", "active", "inactive"),
+    ("presenceSensor", "presence", "presence", "Присутствие", "presence", "present", "not present"),
+    ("tamperAlert", "tamper", "tamper", "Вскрытие", "tamper", "detected", "clear"),
+]
+
+
+def extract_power_energy(main):
+    """powerConsumptionReport -> (power W, energy kWh) if present."""
+    pc = val(main, "powerConsumptionReport", "powerConsumption")
+    if isinstance(pc, dict):
+        power = pc.get("power")
+        energy = pc.get("energy")
+        kwh = round(energy / 1000.0, 3) if isinstance(energy, (int, float)) else None
+        return power, kwh
+    return None, None
+
+
+# --------------------------------------------------------------------------
+# Device model
+# --------------------------------------------------------------------------
+class Device:
+    def __init__(self, dev):
+        self.id = dev["deviceId"]
+        self.name = dev.get("label") or dev.get("name") or self.id
+        self.uid = "st_" + self.id.replace("-", "")[:16]
+        self.caps = set()
+        self.entities = []          # (component_type, object_id, config)
+        self.cmd_handlers = {}      # object_id -> builder(payload) -> [commands]
+        self.supports = set()       # feature flags
+
+    def device_block(self):
+        return {"identifiers": [self.uid], "name": self.name,
+                "manufacturer": "Samsung (SmartThings bridge)"}
+
+    def state_topic(self):
+        return f"{BASE}/{self.id}/state"
+
+    def cmd_topic(self, obj):
+        return f"{BASE}/{self.id}/{obj}/set"
+
+
+def build_model(dev):
+    d = Device(dev)
+    try:
+        st = get_status(d.id)
+    except Exception as e:
+        log.warning("Skip %s (status failed: %s)", d.name, e)
+        return None
+    main = st.get("components", {}).get("main", {})
+    d.caps = set(main.keys())
+    dev_block = d.device_block()
+    avail = [{"topic": AVAIL}]
+
+    def sensor(obj, name, key, dclass=None, unit=None):
+        cfg = {"name": name, "unique_id": f"{d.uid}_{obj}",
+               "state_topic": d.state_topic(),
+               "value_template": "{{ value_json.%s | default('') }}" % key,
+               "availability": avail, "device": dev_block}
+        if dclass:
+            cfg["device_class"] = dclass
+        if unit:
+            cfg["unit_of_measurement"] = unit
+        d.entities.append(("sensor", obj, cfg))
+
+    def binary(obj, name, key, dclass, on, off):
+        cfg = {"name": name, "unique_id": f"{d.uid}_{obj}",
+               "state_topic": d.state_topic(),
+               "value_template": "{{ value_json.%s | default('') }}" % key,
+               "payload_on": on, "payload_off": off,
+               "availability": avail, "device": dev_block}
+        if dclass:
+            cfg["device_class"] = dclass
+        d.entities.append(("binary_sensor", obj, cfg))
+
+    # ---- generic read-only sensors ----
+    for cap, attr, key, name, dclass, unit in SENSORS:
+        if cap in d.caps and attr in main.get(cap, {}):
+            sensor(key, f"{name}", key, dclass, unit)
+    for cap, attr, key, name, dclass, on, off in BINARIES:
+        if cap in d.caps and attr in main.get(cap, {}):
+            binary(key, name, key, dclass, on, off)
+    if "powerConsumptionReport" in d.caps:
+        sensor("power", "Мощность", "power", "power", "W")
+        sensor("energy", "Энергия", "energy", "energy", "kWh")
+
+    # ---- controls ----
+    is_ac = "airConditionerMode" in d.caps
+    is_vac = "samsungce.robotCleanerOperatingState" in d.caps or "robotCleanerMovement" in d.caps
+
+    # Air conditioner -> climate
+    if is_ac:
+        modes = val(main, "airConditionerMode", "supportedAcModes") or \
+            ["cool", "heat", "dry", "wind", "auto"]
+        cfg = {
+            "name": "Кондиционер", "unique_id": f"{d.uid}_climate",
+            "availability": avail, "device": dev_block,
+            "modes": ["off"] + list(modes),
+            "current_temperature_topic": d.state_topic(),
+            "current_temperature_template": "{{ value_json.temperature | default('') }}",
+            "temperature_state_topic": d.state_topic(),
+            "temperature_state_template": "{{ value_json.cooling_setpoint | default('') }}",
+            "temperature_command_topic": d.cmd_topic("temperature"),
+            "mode_state_topic": d.state_topic(),
+            "mode_state_template": "{{ value_json.ac_mode | default('off') }}",
+            "mode_command_topic": d.cmd_topic("mode"),
+            "min_temp": 16, "max_temp": 30, "temp_step": 1,
+        }
+        fan_modes = val(main, "airConditionerFanMode", "supportedAcFanModes")
+        if fan_modes:
+            cfg.update({
+                "fan_modes": list(fan_modes),
+                "fan_mode_state_topic": d.state_topic(),
+                "fan_mode_state_template": "{{ value_json.ac_fan | default('') }}",
+                "fan_mode_command_topic": d.cmd_topic("fan"),
+            })
+        d.entities.append(("climate", "climate", cfg))
+        d.cmd_handlers["temperature"] = lambda p: [cmd("thermostatCoolingSetpoint", "setCoolingSetpoint", [float(p)])]
+
+        def _mode(p):
+            if p == "off":
+                return [cmd("switch", "off")]
+            return [cmd("switch", "on"), cmd("airConditionerMode", "setAirConditionerMode", [p])]
+        d.cmd_handlers["mode"] = _mode
+        d.cmd_handlers["fan"] = lambda p: [cmd("airConditionerFanMode", "setFanMode", [p])]
+
+    # Robot vacuum
+    elif is_vac:
+        cfg = {"name": "Робот-пылесос", "unique_id": f"{d.uid}_vacuum", "schema": "state",
+               "supported_features": ["start", "stop", "pause", "return_home", "battery", "status"],
+               "state_topic": f"{BASE}/{d.id}/vacuum_state",
+               "command_topic": d.cmd_topic("vacuum"),
+               "availability": avail, "device": dev_block}
+        d.entities.append(("vacuum", "vacuum", cfg))
+        d.supports.add("vacuum")
+        d.cmd_handlers["vacuum"] = vacuum_command
+
+    # Power switch (skip if AC already controls power via climate)
+    if "switch" in d.caps and not is_ac:
+        cfg = {"name": "Питание", "unique_id": f"{d.uid}_switch",
+               "state_topic": d.state_topic(),
+               "value_template": "{{ value_json.switch | default('') }}",
+               "command_topic": d.cmd_topic("switch"),
+               "payload_on": "on", "payload_off": "off",
+               "state_on": "on", "state_off": "off",
+               "availability": avail, "device": dev_block}
+        d.entities.append(("switch", "switch", cfg))
+        d.cmd_handlers["switch"] = lambda p: [cmd("switch", p)]
+
+    # Audio: volume (number), mute (switch), input/sound mode (select)
+    if "audioVolume" in d.caps:
+        d.entities.append(("number", "volume", {
+            "name": "Громкость", "unique_id": f"{d.uid}_volume",
+            "state_topic": d.state_topic(),
+            "value_template": "{{ value_json.volume | default(0) }}",
+            "command_topic": d.cmd_topic("volume"),
+            "min": 0, "max": 100, "step": 1,
+            "availability": avail, "device": dev_block}))
+        d.cmd_handlers["volume"] = lambda p: [cmd("audioVolume", "setVolume", [int(float(p))])]
+    if "audioMute" in d.caps:
+        d.entities.append(("switch", "mute", {
+            "name": "Без звука", "unique_id": f"{d.uid}_mute",
+            "state_topic": d.state_topic(),
+            "value_template": "{{ value_json.mute | default('') }}",
+            "command_topic": d.cmd_topic("mute"),
+            "payload_on": "muted", "payload_off": "unmuted",
+            "state_on": "muted", "state_off": "unmuted",
+            "availability": avail, "device": dev_block}))
+        d.cmd_handlers["mute"] = lambda p: [cmd("audioMute", "setMute", [p])]
+    for incap in ("mediaInputSource", "samsungvd.mediaInputSource"):
+        if incap in d.caps:
+            opts = val(main, incap, "supportedInputSources") or []
+            if opts:
+                d.entities.append(("select", "input", {
+                    "name": "Вход", "unique_id": f"{d.uid}_input",
+                    "state_topic": d.state_topic(),
+                    "value_template": "{{ value_json.input_source | default('') }}",
+                    "command_topic": d.cmd_topic("input"),
+                    "options": list(opts),
+                    "availability": avail, "device": dev_block}))
+                d.cmd_handlers["input"] = lambda p, c=incap: [cmd(c, "setInputSource", [p])]
+            break
+
+    if not d.entities:
+        return None
+    return d
+
+
+def cmd(capability, command, arguments=None, component="main"):
+    c = {"component": component, "capability": capability, "command": command}
+    if arguments:
+        c["arguments"] = arguments
+    return c
+
+
+# Vacuum command mapping (edit here if a command does not work on your model)
+def vacuum_command(payload):
+    table = {
+        "start": [cmd("robotCleanerCleaningMode", "setRobotCleanerCleaningMode", ["auto"])],
+        "stop": [cmd("robotCleanerCleaningMode", "setRobotCleanerCleaningMode", ["stop"])],
+        "pause": [cmd("robotCleanerMovement", "setRobotCleanerMovement", ["pause"])],
+        "return_to_base": [cmd("robotCleanerMovement", "setRobotCleanerMovement", ["homing"])],
+    }
+    return table.get(payload)
+
+
+VAC_STATE_MAP = {
+    "charged": "docked", "charging": "docked", "chargingForRemainingJob": "docked",
+    "homing": "returning", "cleaning": "cleaning", "moving": "cleaning",
+    "exploring": "cleaning", "monitoring": "cleaning", "patrol": "cleaning",
+    "paused": "paused", "idle": "idle", "powerSaving": "idle", "error": "error",
+}
+
+
+# --------------------------------------------------------------------------
+# State publishing
+# --------------------------------------------------------------------------
+def publish_state(cl, d):
+    try:
+        st = get_status(d.id)
+    except Exception as e:
+        log.error("Status %s failed: %s", d.name, e)
+        return
+    main = st.get("components", {}).get("main", {})
+    payload = {}
+    for cap, attr, key, *_ in SENSORS:
+        if cap in main:
+            v = val(main, cap, attr)
+            if v is not None:
+                payload[key] = v
+    for cap, attr, key, *_ in BINARIES:
+        if cap in main:
+            v = val(main, cap, attr)
+            if v is not None:
+                payload[key] = v
+    power, energy = extract_power_energy(main)
+    if power is not None:
+        payload["power"] = power
+    if energy is not None:
+        payload["energy"] = energy
+    if "switch" in main:
+        payload["switch"] = val(main, "switch", "switch")
+    if "airConditionerMode" in main:
+        sw = val(main, "switch", "switch")
+        payload["ac_mode"] = "off" if sw == "off" else val(main, "airConditionerMode", "airConditionerMode")
+        payload["ac_fan"] = val(main, "airConditionerFanMode", "fanMode")
+    if "audioVolume" in main:
+        payload["volume"] = val(main, "audioVolume", "volume")
+    if "audioMute" in main:
+        payload["mute"] = val(main, "audioMute", "mute")
+    for incap in ("mediaInputSource", "samsungvd.mediaInputSource"):
+        if incap in main:
+            payload["input_source"] = val(main, incap, "inputSource")
+            break
+    cl.publish(d.state_topic(), json.dumps(payload), retain=True)
+
+    if "vacuum" in d.supports:
+        op = (val(main, "samsungce.robotCleanerOperatingState", "operatingState")
+              or val(main, "robotCleanerMovement", "robotCleanerMovement"))
+        vac = {"state": VAC_STATE_MAP.get(op, "idle"),
+               "battery_level": val(main, "battery", "battery")}
+        cl.publish(f"{BASE}/{d.id}/vacuum_state", json.dumps(vac), retain=True)
+
+
+# --------------------------------------------------------------------------
 # MQTT
 # --------------------------------------------------------------------------
+DEVICES = {}            # device_id -> Device
+_cmd_index = {}         # topic -> (device, object_id)
+
+
 def mqtt_config():
-    token = os.environ.get("SUPERVISOR_TOKEN")
-    req = urllib.request.Request("http://supervisor/services/mqtt", method="GET")
-    req.add_header("Authorization", "Bearer " + token)
+    sup = os.environ.get("SUPERVISOR_TOKEN")
+    req = urllib.request.Request("http://supervisor/services/mqtt")
+    req.add_header("Authorization", "Bearer " + sup)
     with urllib.request.urlopen(req, timeout=15) as resp:
         return json.load(resp)["data"]
 
@@ -220,29 +496,37 @@ def mqtt_config():
 client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="smartthings_bridge")
 
 
-def on_connect(cl, userdata, flags, reason_code, properties):
-    log.info("MQTT connected (%s)", reason_code)
-    cl.publish(AVAIL_TOPIC, "online", retain=True)
-    publish_discovery()
-    if VAC_ID:
-        cl.subscribe(f"{BASE_TOPIC}/vacuum/command")
+def on_connect(cl, userdata, flags, rc, props):
+    log.info("MQTT connected (%s)", rc)
+    cl.publish(AVAIL, "online", retain=True)
+    for d in DEVICES.values():
+        for comp, obj, cfg in d.entities:
+            cl.publish(f"{DISC}/{comp}/{d.uid}/{obj}/config", json.dumps(cfg), retain=True)
+        for obj in d.cmd_handlers:
+            topic = d.cmd_topic(obj)
+            _cmd_index[topic] = (d, obj)
+            cl.subscribe(topic)
+    log.info("Published discovery for %d devices, %d command topics",
+             len(DEVICES), len(_cmd_index))
 
 
 def on_message(cl, userdata, msg):
     payload = msg.payload.decode(errors="replace").strip()
-    log.info("Command on %s: %s", msg.topic, payload)
-    if msg.topic == f"{BASE_TOPIC}/vacuum/command" and VAC_ID:
-        cmds = VACUUM_COMMANDS.get(payload)
-        if not cmds:
-            log.warning("Unknown vacuum command: %s", payload)
+    entry = _cmd_index.get(msg.topic)
+    if not entry:
+        return
+    d, obj = entry
+    handler = d.cmd_handlers.get(obj)
+    log.info("CMD %s [%s.%s] <- %s", d.name, d.id[:8], obj, payload)
+    try:
+        commands = handler(payload)
+        if not commands:
+            log.warning("No command mapping for %s=%s", obj, payload)
             return
-        try:
-            send_commands(VAC_ID, cmds)
-            log.info("Sent vacuum command '%s'", payload)
-        except Exception as e:
-            log.error("Vacuum command '%s' failed: %s", payload, e)
-        # refresh state soon after a command
-        threading.Timer(3.0, poll_vacuum).start()
+        send_commands(d.id, commands)
+        threading.Timer(3.0, lambda: publish_state(cl, d)).start()
+    except Exception as e:
+        log.error("Command %s/%s failed: %s", d.name, obj, e)
 
 
 client.on_connect = on_connect
@@ -250,168 +534,62 @@ client.on_message = on_message
 
 
 # --------------------------------------------------------------------------
-# Discovery
+# Discovery filter
 # --------------------------------------------------------------------------
-def _dev(ident, name, model):
-    return {"identifiers": [ident], "name": name,
-            "manufacturer": "Samsung (SmartThings bridge)", "model": model}
-
-
-def _pub_cfg(topic, cfg):
-    client.publish(topic, json.dumps(cfg), retain=True)
-
-
-def publish_discovery():
-    if OVEN_ID:
-        dev = _dev("st_oven", "Духовка Samsung", "oven")
-        avail = [{"topic": AVAIL_TOPIC}]
-        sensors = [
-            ("machine_state", "Состояние", "machine_state", None, None),
-            ("job_state", "Задание", "job_state", None, None),
-            ("oven_mode", "Режим", "oven_mode", None, None),
-            ("completion_time", "Завершение", "completion_time", "timestamp", None),
-            ("progress", "Прогресс", "progress", None, "%"),
-            ("temperature", "Температура", "temperature", "temperature", "°C"),
-            ("setpoint", "Уставка", "setpoint", "temperature", "°C"),
-        ]
-        for oid, nm, key, dclass, unit in sensors:
-            cfg = {
-                "name": nm,
-                "unique_id": f"st_oven_{oid}",
-                "state_topic": f"{BASE_TOPIC}/oven/state",
-                "value_template": "{{ value_json.%s }}" % key,
-                "availability": avail,
-                "device": dev,
-            }
-            if dclass:
-                cfg["device_class"] = dclass
-            if unit:
-                cfg["unit_of_measurement"] = unit
-            _pub_cfg(f"{DISC}/sensor/st_oven/{oid}/config", cfg)
-        # door
-        _pub_cfg(f"{DISC}/binary_sensor/st_oven/door/config", {
-            "name": "Дверца",
-            "unique_id": "st_oven_door",
-            "state_topic": f"{BASE_TOPIC}/oven/state",
-            "value_template": "{{ value_json.door }}",
-            "payload_on": "open", "payload_off": "closed",
-            "device_class": "door",
-            "availability": avail, "device": dev,
-        })
-
-    if VAC_ID:
-        dev = _dev("st_vacuum", "Робот-пылесос Samsung", "robot vacuum")
-        avail = [{"topic": AVAIL_TOPIC}]
-        _pub_cfg(f"{DISC}/vacuum/st_vacuum/config", {
-            "name": "Робот-пылесос",
-            "unique_id": "st_vacuum",
-            "schema": "state",
-            "supported_features": ["start", "stop", "pause", "return_home", "battery", "status"],
-            "state_topic": f"{BASE_TOPIC}/vacuum/state",
-            "command_topic": f"{BASE_TOPIC}/vacuum/command",
-            "availability": avail, "device": dev,
-        })
-        # extra sensors
-        for oid, nm, key, unit in [
-            ("battery", "Заряд", "battery_level", "%"),
-            ("operating_state", "Операция", "operating_state", None),
-            ("cleaning_mode", "Режим уборки", "cleaning_mode", None),
-        ]:
-            cfg = {
-                "name": nm, "unique_id": f"st_vacuum_{oid}",
-                "state_topic": f"{BASE_TOPIC}/vacuum/state",
-                "value_template": "{{ value_json.%s }}" % key,
-                "availability": avail, "device": dev,
-            }
-            if oid == "battery":
-                cfg["device_class"] = "battery"
-            if unit:
-                cfg["unit_of_measurement"] = unit
-            _pub_cfg(f"{DISC}/sensor/st_vacuum/{oid}/config", cfg)
-
-
-# --------------------------------------------------------------------------
-# Polling
-# --------------------------------------------------------------------------
-def poll_oven():
-    if not OVEN_ID:
-        return
-    try:
-        st = get_status(OVEN_ID)
-    except Exception as e:
-        log.error("Oven status failed: %s", e)
-        return
-    mode = cval(st, "samsungce.ovenMode", "ovenMode") or cval(st, "ovenMode", "ovenMode")
-    payload = {
-        "machine_state": cval(st, "ovenOperatingState", "machineState"),
-        "job_state": cval(st, "ovenOperatingState", "ovenJobState"),
-        "oven_mode": mode,
-        "completion_time": cval(st, "ovenOperatingState", "completionTime"),
-        "progress": cval(st, "ovenOperatingState", "progress"),
-        "temperature": cval(st, "temperatureMeasurement", "temperature"),
-        "setpoint": cval(st, "ovenSetpoint", "ovenSetpoint"),
-        "door": cval(st, "samsungce.doorState", "doorState") or cval(st, "doorState", "doorState"),
-    }
-    client.publish(f"{BASE_TOPIC}/oven/state", json.dumps(payload), retain=True)
-    log.debug("Oven: %s", payload)
-
-
-def poll_vacuum():
-    if not VAC_ID:
-        return
-    try:
-        st = get_status(VAC_ID)
-    except Exception as e:
-        log.error("Vacuum status failed: %s", e)
-        return
-    op = (cval(st, "samsungce.robotCleanerOperatingState", "operatingState")
-          or cval(st, "robotCleanerMovement", "robotCleanerMovement"))
-    ha_state = VAC_STATE_MAP.get(op, "idle")
-    battery = cval(st, "battery", "battery")
-    clean_mode = (cval(st, "samsungce.robotCleanerCleaningMode", "cleaningMode")
-                  or cval(st, "robotCleanerCleaningMode", "robotCleanerCleaningMode"))
-    payload = {
-        "state": ha_state,
-        "battery_level": battery,
-        "operating_state": op,
-        "cleaning_mode": clean_mode,
-    }
-    client.publish(f"{BASE_TOPIC}/vacuum/state", json.dumps(payload), retain=True)
-    log.debug("Vacuum: %s", payload)
+def wanted(dev):
+    name = (dev.get("label") or dev.get("name") or "").lower()
+    did = dev.get("deviceId", "").lower()
+    hay = name + " " + did
+    if INCLUDE and not any(s in hay for s in INCLUDE):
+        return False
+    if any(s in hay for s in EXCLUDE):
+        return False
+    return True
 
 
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
 def main():
-    # Validate token up front (clear error in the log if seeding is wrong).
     try:
-        get_token()
+        token()
     except Exception as e:
         log.error("Startup token error: %s", e)
 
+    try:
+        devs = list_devices()
+    except Exception as e:
+        log.error("Device list failed: %s", e)
+        devs = []
+    log.info("Account has %d devices", len(devs))
+    for dev in devs:
+        if not wanted(dev):
+            continue
+        model = build_model(dev)
+        if model:
+            DEVICES[model.id] = model
+            log.info("Mapped: %s (%d entities)", model.name, len(model.entities))
+    log.info("Exposing %d devices", len(DEVICES))
+
     cfg = mqtt_config()
-    host = cfg["host"]
-    port = int(cfg["port"])
     if cfg.get("username"):
         client.username_pw_set(cfg["username"], cfg.get("password"))
     if str(cfg.get("ssl", False)).lower() in ("true", "1"):
         client.tls_set(cert_reqs=ssl.CERT_NONE)
         client.tls_insecure_set(True)
-    client.will_set(AVAIL_TOPIC, "offline", retain=True)
-    log.info("Connecting to MQTT %s:%s", host, port)
-    client.connect(host, port, keepalive=60)
+    client.will_set(AVAIL, "offline", retain=True)
+    client.connect(cfg["host"], int(cfg["port"]), keepalive=60)
     client.loop_start()
 
     try:
         while True:
-            poll_oven()
-            poll_vacuum()
+            for d in list(DEVICES.values()):
+                publish_state(client, d)
             time.sleep(POLL)
     except KeyboardInterrupt:
         pass
     finally:
-        client.publish(AVAIL_TOPIC, "offline", retain=True)
+        client.publish(AVAIL, "offline", retain=True)
         client.loop_stop()
         client.disconnect()
 

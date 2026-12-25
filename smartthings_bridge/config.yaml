@@ -1,10 +1,11 @@
 name: SmartThings Bridge
-version: "0.1.0"
+version: "0.2.0"
 slug: smartthings_bridge
 description: >-
-  Мост Samsung SmartThings (духовка + робот-пылесос) в MQTT через токен
-  SmartThings CLI (controller:stCli). Без платного SmartThings API плана.
-url: "https://local/smartthings_bridge"
+  Универсальный мост Samsung SmartThings в MQTT через токен SmartThings CLI
+  (controller:stCli). Авто-обнаружение устройств, мониторинг + управление.
+  Без платного SmartThings API плана.
+url: "https://github.com/dyachenkoole-bit/ha-smartthings-bridge"
 arch:
   - aarch64
   - amd64
@@ -17,14 +18,16 @@ services:
 options:
   refresh_token: ""
   poll_interval: 30
-  oven_device_id: "2ca8bb3e-4231-0117-2ef7-07677422a0ac"
-  vacuum_device_id: "dd761fb5-2219-4f3c-080e-8578d0feebfe"
+  include: []
+  exclude: []
   discovery_prefix: "homeassistant"
   log_level: "info"
 schema:
   refresh_token: str
   poll_interval: int(10,)
-  oven_device_id: str?
-  vacuum_device_id: str?
+  include:
+    - str
+  exclude:
+    - str
   discovery_prefix: str
   log_level: list(debug|info|warning|error)
