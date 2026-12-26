@@ -356,11 +356,19 @@ def build_model(dev):
 
     # Robot vacuum
     elif is_vac:
+        feats = ["start", "stop", "pause", "return_home", "battery", "status"]
         cfg = {"name": "Робот-пылесос", "unique_id": f"{d.uid}_vacuum", "schema": "state",
-               "supported_features": ["start", "stop", "pause", "return_home", "battery", "status"],
                "state_topic": f"{BASE}/{d.id}/vacuum_state",
                "command_topic": d.cmd_topic("vacuum"),
                "availability": avail, "device": dev_block}
+        # Suction power via robotCleanerTurboMode (exposed as HA fan_speed).
+        if "robotCleanerTurboMode" in d.caps:
+            feats.append("fan_speed")
+            cfg["fan_speed_list"] = ["off", "silence", "extra_silence", "on"]
+            cfg["set_fan_speed_topic"] = d.cmd_topic("vacuum_fan")
+            d.cmd_handlers["vacuum_fan"] = lambda p: [
+                cmd("robotCleanerTurboMode", "setRobotCleanerTurboMode", [p])]
+        cfg["supported_features"] = feats
         d.entities.append(("vacuum", "vacuum", cfg))
         d.supports.add("vacuum")
         d.cmd_handlers["vacuum"] = vacuum_command
@@ -423,11 +431,13 @@ def cmd(capability, command, arguments=None, component="main"):
     return c
 
 
-# Vacuum command mapping (edit here if a command does not work on your model)
+# Vacuum command mapping (edit here if a command does not work on your model).
+# Mapped onto robotCleanerMovement, which POWERBOT / Jet Bot report and accept
+# directly (states seen on-device: cleaning, pause, homing, stop, charging...).
 def vacuum_command(payload):
     table = {
-        "start": [cmd("robotCleanerCleaningMode", "setRobotCleanerCleaningMode", ["auto"])],
-        "stop": [cmd("robotCleanerCleaningMode", "setRobotCleanerCleaningMode", ["stop"])],
+        "start": [cmd("robotCleanerMovement", "setRobotCleanerMovement", ["cleaning"])],
+        "stop": [cmd("robotCleanerMovement", "setRobotCleanerMovement", ["stop"])],
         "pause": [cmd("robotCleanerMovement", "setRobotCleanerMovement", ["pause"])],
         "return_to_base": [cmd("robotCleanerMovement", "setRobotCleanerMovement", ["homing"])],
     }
@@ -438,7 +448,10 @@ VAC_STATE_MAP = {
     "charged": "docked", "charging": "docked", "chargingForRemainingJob": "docked",
     "homing": "returning", "cleaning": "cleaning", "moving": "cleaning",
     "exploring": "cleaning", "monitoring": "cleaning", "patrol": "cleaning",
-    "paused": "paused", "idle": "idle", "powerSaving": "idle", "error": "error",
+    "point": "cleaning", "after": "cleaning", "washing_mop": "cleaning",
+    "paused": "paused", "pause": "paused",
+    "idle": "idle", "powerSaving": "idle", "reserve": "idle", "off": "idle",
+    "alarm": "error", "error": "error",
 }
 
 
@@ -485,10 +498,17 @@ def publish_state(cl, d):
     cl.publish(d.state_topic(), json.dumps(payload), retain=True)
 
     if "vacuum" in d.supports:
-        op = (val(main, "samsungce.robotCleanerOperatingState", "operatingState")
-              or val(main, "robotCleanerMovement", "robotCleanerMovement"))
-        vac = {"state": VAC_STATE_MAP.get(op, "idle"),
-               "battery_level": val(main, "battery", "battery")}
+        op_state = val(main, "samsungce.robotCleanerOperatingState", "operatingState")
+        movement = val(main, "robotCleanerMovement", "robotCleanerMovement")
+        # A clear "on the dock" signal wins; otherwise go by movement.
+        if op_state in ("charged", "charging", "chargingForRemainingJob"):
+            state = "docked"
+        else:
+            state = VAC_STATE_MAP.get(movement or op_state, "idle")
+        vac = {"state": state, "battery_level": val(main, "battery", "battery")}
+        turbo = val(main, "robotCleanerTurboMode", "robotCleanerTurboMode")
+        if turbo is not None:
+            vac["fan_speed"] = turbo
         cl.publish(f"{BASE}/{d.id}/vacuum_state", json.dumps(vac), retain=True)
 
 
