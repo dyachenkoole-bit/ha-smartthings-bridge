@@ -71,6 +71,7 @@ log = logging.getLogger("stbridge")
 _tok_lock = threading.Lock()
 _access_token = None
 _access_expiry = 0.0
+_refresh_fail_until = 0.0   # backoff: don't hammer the auth endpoint on failure
 
 
 def _stored_rt():
@@ -104,7 +105,10 @@ def _post_refresh(rt):
 
 
 def refresh_token():
-    global _access_token, _access_expiry
+    global _access_token, _access_expiry, _refresh_fail_until
+    if time.time() < _refresh_fail_until:
+        raise RuntimeError("Token refresh in backoff (previous refresh failed). "
+                           "Fix the refresh_token option and restart.")
     cands = []
     s = _stored_rt()
     if s:
@@ -119,7 +123,8 @@ def refresh_token():
         try:
             body = _post_refresh(rt)
         except urllib.error.HTTPError as e:
-            err = RuntimeError(f"Refresh failed ({src}) {e.code}: {e.read().decode(errors='replace')}")
+            detail = e.read().decode(errors="replace")[:160].replace("\n", " ")
+            err = RuntimeError(f"Refresh failed ({src}) {e.code}: {detail}")
             log.warning("%s", err)
             continue
         _access_token = body["access_token"]
@@ -128,6 +133,8 @@ def refresh_token():
             _save_rt(body["refresh_token"])
         log.info("Access token refreshed via %s (expires in %ss)", src, body.get("expires_in"))
         return _access_token
+    # all candidates failed: back off so we don't spam the auth endpoint
+    _refresh_fail_until = time.time() + 60
     raise err or RuntimeError("Refresh failed")
 
 
@@ -618,7 +625,18 @@ def main():
         client.tls_set(cert_reqs=ssl.CERT_NONE)
         client.tls_insecure_set(True)
     client.will_set(AVAIL, "offline", retain=True)
-    client.connect(cfg["host"], int(cfg["port"]), keepalive=60)
+    # Retry the MQTT connection instead of crashing the whole add-on (which
+    # would restart in a tight loop and hammer the token endpoint).
+    while True:
+        try:
+            client.connect(cfg["host"], int(cfg["port"]), keepalive=60)
+            break
+        except Exception as e:
+            log.error("MQTT connect to %s:%s failed: %s", cfg["host"], cfg["port"], e)
+            log.error("Check mqtt_host / mqtt_port / mqtt_ssl. For the Mosquitto "
+                      "add-on use host core-mosquitto, port 1883, mqtt_ssl: false. "
+                      "Retrying in 15s.")
+            time.sleep(15)
     client.loop_start()
 
     try:
