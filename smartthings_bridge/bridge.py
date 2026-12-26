@@ -356,7 +356,9 @@ def build_model(dev):
 
     # Robot vacuum
     elif is_vac:
-        feats = ["start", "stop", "pause", "return_home", "battery", "status"]
+        # NB: "battery" is NOT a valid MQTT-vacuum supported_feature; including it
+        # makes HA reject the whole discovery config. Battery stays a separate sensor.
+        feats = ["start", "stop", "pause", "return_home", "status"]
         cfg = {"name": "Робот-пылесос", "unique_id": f"{d.uid}_vacuum", "schema": "state",
                "state_topic": f"{BASE}/{d.id}/vacuum_state",
                "command_topic": d.cmd_topic("vacuum"),
@@ -505,7 +507,7 @@ def publish_state(cl, d):
             state = "docked"
         else:
             state = VAC_STATE_MAP.get(movement or op_state, "idle")
-        vac = {"state": state, "battery_level": val(main, "battery", "battery")}
+        vac = {"state": state}
         turbo = val(main, "robotCleanerTurboMode", "robotCleanerTurboMode")
         if turbo is not None:
             vac["fan_speed"] = turbo
