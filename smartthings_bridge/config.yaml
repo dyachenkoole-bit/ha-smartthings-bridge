@@ -1,5 +1,5 @@
 name: SmartThings Bridge
-version: "0.2.0"
+version: "0.2.1"
 slug: smartthings_bridge
 description: >-
   Универсальный мост Samsung SmartThings в MQTT через токен SmartThings CLI
@@ -13,6 +13,7 @@ arch:
 init: false
 startup: application
 boot: manual
+hassio_api: true
 services:
   - mqtt:need
 options:
@@ -20,6 +21,11 @@ options:
   poll_interval: 30
   include: []
   exclude: []
+  mqtt_host: ""
+  mqtt_port: 1883
+  mqtt_username: ""
+  mqtt_password: ""
+  mqtt_ssl: false
   discovery_prefix: "homeassistant"
   log_level: "info"
 schema:
@@ -29,5 +35,10 @@ schema:
     - str
   exclude:
     - str
+  mqtt_host: str?
+  mqtt_port: int(1,65535)?
+  mqtt_username: str?
+  mqtt_password: password?
+  mqtt_ssl: bool?
   discovery_prefix: str
   log_level: list(debug|info|warning|error)

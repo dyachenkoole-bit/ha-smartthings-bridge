@@ -54,6 +54,13 @@ LOG_LEVEL = (OPTS.get("log_level") or "info").upper()
 INCLUDE = [s.strip().lower() for s in (OPTS.get("include") or []) if s.strip()]
 EXCLUDE = [s.strip().lower() for s in (OPTS.get("exclude") or []) if s.strip()]
 
+# Optional manual MQTT settings (fallback if Supervisor service discovery fails)
+MQTT_HOST = (OPTS.get("mqtt_host") or "").strip()
+MQTT_PORT = int(OPTS.get("mqtt_port") or 1883)
+MQTT_USER = (OPTS.get("mqtt_username") or "").strip()
+MQTT_PASS = OPTS.get("mqtt_password") or ""
+MQTT_SSL = bool(OPTS.get("mqtt_ssl", False))
+
 logging.basicConfig(level=getattr(logging, LOG_LEVEL, logging.INFO),
                     format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("stbridge")
@@ -486,11 +493,29 @@ _cmd_index = {}         # topic -> (device, object_id)
 
 
 def mqtt_config():
+    # 1) Manual options win if provided (most portable; works with any broker).
+    if MQTT_HOST:
+        log.info("Using MQTT from add-on options: %s:%s", MQTT_HOST, MQTT_PORT)
+        return {"host": MQTT_HOST, "port": MQTT_PORT,
+                "username": MQTT_USER, "password": MQTT_PASS, "ssl": MQTT_SSL}
+    # 2) Otherwise ask the Supervisor for the MQTT service.
     sup = os.environ.get("SUPERVISOR_TOKEN")
+    if not sup:
+        raise RuntimeError("No SUPERVISOR_TOKEN and no mqtt_host option set")
     req = urllib.request.Request("http://supervisor/services/mqtt")
     req.add_header("Authorization", "Bearer " + sup)
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.load(resp)["data"]
+    req.add_header("Accept", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = json.load(resp)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Supervisor /services/mqtt -> {e.code}: "
+                           f"{e.read().decode(errors='replace')}")
+    data = (body or {}).get("data") or {}
+    if not data.get("host"):
+        raise RuntimeError("Supervisor returned no MQTT host (data=%s)" % body)
+    log.info("Using MQTT from Supervisor service: %s:%s", data.get("host"), data.get("port"))
+    return data
 
 
 client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="smartthings_bridge")
@@ -551,11 +576,26 @@ def wanted(dev):
 # Main
 # --------------------------------------------------------------------------
 def main():
+    # 1) Resolve MQTT first — before any device/API calls — so a misconfig
+    #    doesn't make us re-poll 17 devices on every restart.
+    cfg = None
+    while cfg is None:
+        try:
+            cfg = mqtt_config()
+        except Exception as e:
+            log.error("MQTT not available: %s", e)
+            log.error("Fix: set mqtt_host (e.g. core-mosquitto) + mqtt_username / "
+                      "mqtt_password in the add-on options, or make sure the Mosquitto "
+                      "add-on is running. Retrying in 60s.")
+            time.sleep(60)
+
+    # 2) Token
     try:
         token()
     except Exception as e:
         log.error("Startup token error: %s", e)
 
+    # 3) Discover and map devices
     try:
         devs = list_devices()
     except Exception as e:
@@ -571,9 +611,9 @@ def main():
             log.info("Mapped: %s (%d entities)", model.name, len(model.entities))
     log.info("Exposing %d devices", len(DEVICES))
 
-    cfg = mqtt_config()
+    # 4) Connect to MQTT (discovery is published from on_connect)
     if cfg.get("username"):
-        client.username_pw_set(cfg["username"], cfg.get("password"))
+        client.username_pw_set(cfg["username"], cfg.get("password") or None)
     if str(cfg.get("ssl", False)).lower() in ("true", "1"):
         client.tls_set(cert_reqs=ssl.CERT_NONE)
         client.tls_insecure_set(True)
