@@ -621,7 +621,14 @@ def main():
     # 4) Connect to MQTT (discovery is published from on_connect)
     if cfg.get("username"):
         client.username_pw_set(cfg["username"], cfg.get("password") or None)
-    if str(cfg.get("ssl", False)).lower() in ("true", "1"):
+    use_ssl = str(cfg.get("ssl", False)).lower() in ("true", "1")
+    # Safety net: port 1883 is the standard plaintext MQTT port. SSL there
+    # always fails with an EOF handshake error, so ignore the flag in that case.
+    if use_ssl and int(cfg.get("port", 1883)) == 1883:
+        log.warning("mqtt_ssl is enabled but port is 1883 (plaintext MQTT). "
+                    "Ignoring SSL. Use port 8883 if you really want TLS.")
+        use_ssl = False
+    if use_ssl:
         client.tls_set(cert_reqs=ssl.CERT_NONE)
         client.tls_insecure_set(True)
     client.will_set(AVAIL, "offline", retain=True)
