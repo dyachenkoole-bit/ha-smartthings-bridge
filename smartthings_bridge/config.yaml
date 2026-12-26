@@ -1,5 +1,5 @@
 name: SmartThings Bridge
-version: "0.3.1"
+version: "0.3.2"
 slug: smartthings_bridge
 description: >-
   Универсальный мост Samsung SmartThings в MQTT через токен SmartThings CLI
@@ -12,7 +12,7 @@ arch:
   - armv7
 init: false
 startup: application
-boot: manual
+boot: auto
 hassio_api: true
 services:
   - mqtt:need
